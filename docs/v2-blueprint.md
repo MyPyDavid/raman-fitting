@@ -1,6 +1,8 @@
 # raman-fitting v2 — Architecture Blueprint
 
-Status: draft 2, revised after design review (29 November 2026)
+Status: draft 2.1, revised after design review (29 November 2026)
+Companion document: [interchange-eln.md](interchange-eln.md) — RO-Crate / ELN
+interchange (eLabFTW, Chemotion)
 Context: PR #28 (`dev-081`) restructured the package but is unfinished. This blueprint
 defines the target design for a modern 1.0: a general-purpose framework for
 reproducible non-linear fitting of spectra, with Raman peak fitting as the first
@@ -78,6 +80,7 @@ domain function driven by a ratio spec. See §13 for the change log.
 | Engine isolation | Separate environment/subprocess when dependency pins conflict | Decided |
 | Processed datasets and fitted curves | Stored (accepted file-count cost) | Decided |
 | Retry policy for `failed` runs | New run hash (new options hash) | Decided |
+| ELN interchange | RO-Crate/.eln export first, import later and narrow; eLabFTW primary, Chemotion after a spike; see [interchange-eln.md](interchange-eln.md) | Recommended |
 
 ## 4. Architecture
 
@@ -92,6 +95,7 @@ services     fitting/  exports/  analysis (DuckDB)
 domain       samples/  datasets/  processing/  specs  engines/ (protocol + registry)
 core         types, hashing, config, cattrs converter, errors
 adapters     catalog/ (Django ORM, SQLite)   arraystore/ (Parquet)   plugins/*
+             interchange/ (RO-Crate / .eln, outermost; see companion doc)
 ```
 
 Package layout:
@@ -106,6 +110,9 @@ src/<framework>/
   engines/       # FitEngine protocol, EngineConfig, registry
   fitting/       # run services (run_fit, run_batch), orchestration
   exports/       # plots, Excel/CSV/Parquet export, reports; built from queries
+  interchange/   # RO-Crate / .eln export+import adapter (see docs/interchange-eln.md)
+    rocrate/     #   mapping.py (declarative), writer.py, reader.py (later),
+                 #   profiles.py, validate.py
   catalog/       # Django app: models, migrations, admin, repositories
   arraystore/    # Parquet writer/reader, layout resolution, DuckDB helpers
   cli/           # Typer app
@@ -166,9 +173,28 @@ bloat every foreign key, and the parameter table will be by far the largest.
 | Dataset | hash, kind, parents (many-to-many), recipe hash, array checksum, point count; kinds such as raw, processed, averaged |
 | PipelineSpec | name, version, steps JSON, hash |
 | ModelSpec | engine, name, version, spec JSON, hash |
-| FitRun | run hash, engine, engine version, status, options JSON, metric columns (chi², reduced chi², AIC, BIC, nfev), diagnostics JSON, library versions, timestamps |
+| FitRun | run hash, engine, engine version, status, options JSON, metric columns (chi², reduced chi², AIC, BIC, nfev), diagnostics JSON, library versions, timestamps, created-by person, description, notes |
 | FitRunInput | run, dataset, order, role (a run can take several datasets) |
 | FitParameter | run, optional dataset, scope (global or local), component, name, value, stderr, **init value, min, max, vary, expr, unit** |
+| Project | uuid, name, description, keywords, license (SPDX id or URL), publisher/organization, optional funding — crate root and license for ELN export |
+| Person | uuid, name, ORCID (optional), affiliation (optional ROR id), optional contact; roles as creator/operator/agent |
+| Instrument | uuid, name, manufacturer, model, serial number, optional persistent identifier, technique |
+| ExternalReference | system (elabftw, chemotion, other), instance base URL, entity type, external id, URL, direction (exported/imported), crate sha256, timestamp, local entity — enables idempotent re-export and origin tracking |
+
+Additional metadata: `Measurement` gains uuid, operator, time-zone-aware
+acquired-at and technique-specific **acquisition settings (JSON)** — Raman:
+laser wavelength/power, grating, objective, integration time, accumulations;
+EIS: frequency range, amplitude, DC bias, cell/electrode setup, temperature —
+validated per technique by the plugin. `Sample` gains uuid, description,
+material/composition, supplier/batch, preparation notes, keywords and optional
+chemical identifiers (InChI, SMILES, CAS). `FileRecord` gains media type and
+size. `Dataset` gains per-column unit strings (optional unit URI).
+
+Metadata is collected at ingest: readers extract instrument-file headers, a TOML
+sidecar next to the data files (or CLI options) supplies the rest, and projects
+can set shared defaults. All timestamps are ISO 8601 with a time zone; units are
+strings with optional standard unit URIs. See [interchange-eln.md](interchange-eln.md)
+§4 for the full rationale and §10 for the personal-data rules.
 
 Notes:
 
@@ -359,6 +385,11 @@ compatible with calling them as dependencies; keep notices if code is copied.
 - **Contract tests** for every adapter against golden results, plus a scheduled
   run against the newest upstream release to catch numerical drift.
 - **Import-linter check** that core and domain never import Django.
+- **Interchange (see [interchange-eln.md](interchange-eln.md) §8):** golden
+  crates per profile; re-exporting the same project yields an identical crate
+  apart from timestamps; official RO-Crate validators and ELN specification
+  rules run in CI; import smoke tests against containerized eLabFTW at each
+  pinned version (nightly, optional), and Chemotion when feasible.
 
 ## 11. Way forward
 
@@ -368,12 +399,16 @@ compatible with calling them as dependencies; keep notices if code is copied.
 | 1. Core with Raman as engine #1 | Core types, cattrs converter, hashing, sample and filename parsing, readers, processing pipeline, `ModelSpec` and lmfit builder, `FitOutcome` | New code reproduces the golden results |
 | 2. Persistence | Array store, catalog app with migrations and admin, repository protocols, run lifecycle | Idempotency and hash-stability tests pass |
 | 3. Services, CLI, exports | `run_fit` and `run_batch`, exports built from queries, deprecation shim for old imports | Release 0.9 |
+| 3b. ELN interchange | Catalog metadata additions (Project, Person, Instrument, ExternalReference — migrate early, in phase 2), RO-Crate/.eln exporter with profiles, golden-crate tests | Export passes RO-Crate + ELN validation and imports into a pinned eLabFTW version (see [interchange-eln.md](interchange-eln.md) §12) |
 | 4. EIS plugin | EIS dataset kind, readers, spec classes, impedance.py adapter, golden tests, CI job against the latest release | Contract holds without changes to the core |
-| 5. Web | Django project, admin first, tasks with a verified backend, generic views driven by dataset kind | Fits run from the browser with idempotent retries |
+| 5. Web | Django project, admin first, tasks with a verified backend, generic views driven by dataset kind; narrow .eln importer optional here | Fits run from the browser with idempotent retries |
 | 6. 1.0 and more engines | EISFitpython (global-local), PyEIS if compatible, entry-point discovery if wanted | Public release |
 
 **Avoid designing the abstraction from one example:** finish phase 1 against the
-contract, then let phase 4 (EIS) test it before generalizing the UI.
+contract, then let phase 4 (EIS) test it before generalizing the UI. The
+**Chemotion spike** ([interchange-eln.md](interchange-eln.md) §7) runs during
+phase 0 or 1, because its outcome (import accepted / native profile / manual
+attach) changes the interchange design.
 
 ## 12. Decisions (settled) and risks
 
@@ -404,13 +439,20 @@ All formerly open decisions are settled as of this revision:
     rows are retained as history.
 
 Remaining verification items (not decisions): production task backend SQLite
-support, and numerical-drift monitoring for third-party engines.
+support, and numerical-drift monitoring for third-party engines. The ELN
+interchange open decisions (export unit, entity types for instrument/sample,
+Chemotion route, RO-Crate version, raw-data inclusion, personal-data defaults,
+ro-crate-py vs own writer, API push) are tracked in
+[interchange-eln.md](interchange-eln.md) §11.
 
 Known risks: the contents of PR #28 are unverified from the review side (this
 blueprint's `dev-081` assessment is firsthand from a repository clone); young
 Django task backends; SQLite writer contention with many workers; numerical
 drift in third-party engines; premature generalization of the plugin contract;
-scope creep beyond Raman and one EIS engine.
+scope creep beyond Raman and one EIS engine; ELN interchange differences
+(what ELNs display, changing eLabFTW export formats, unknown Chemotion import
+support) and metadata-entry burden on users (mitigated by sidecars, defaults
+and header extraction) — see [interchange-eln.md](interchange-eln.md) §11.
 
 ## 13. Change log from draft 1
 
@@ -433,3 +475,9 @@ Django as an optional extra, name stays `raman-fitting`, engine version recorded
 not hashed, SQLite first, batched Parquet files, Python 3.12 floor, readers-only
 vendoring, separate-environment engine isolation, processed datasets and fitted
 curves stored, and new run hashes for retries of failed runs.
+
+Revision 2.2 adds the ELN interchange companion document
+([interchange-eln.md](interchange-eln.md)): RO-Crate/.eln export as an outer
+adapter, catalog additions (Project, Person, Instrument, ExternalReference,
+acquisition settings, uuids), export-first/narrow-import strategy targeting
+eLabFTW first with a Chemotion spike, and phase 3b for the exporter.
