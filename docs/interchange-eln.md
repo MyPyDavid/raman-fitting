@@ -289,3 +289,37 @@ Publishing to the Chemotion repository is a separate, later target.
 - ELN Finder entries for Chemotion and other ELNs (ULB Darmstadt)
 - Chemotion Knowledge Graph papers (arXiv 2509.01536)
 - ro-crate-py issue tracker (profile helpers)
+
+---
+
+## 14. Addendum: verification of instrument-metadata availability (29 November 2026)
+
+**Verified against the `dev-081` branch.** The assumption in §4 that "readers
+extract what instrument file headers already contain" is **not met by the
+current data formats**:
+
+- The bundled fixtures (`src/raman_fitting/example_fixtures/testDW38C_pos*.txt`,
+  `Si_spectrum01.txt`) are headerless two-column tab-separated numeric data; no
+  header lines exist at all.
+- The parser pipeline (`imports/spectrum/fileparsers/`) only handles column
+  headers for data keys (`ramanshift`, `intensity`, `counts`, … — see
+  `column_headers.py`) and explicitly supports headerless files
+  (`reader.check_if_header_is_also_a_row_of_data`). Nothing parses instrument
+  metadata: no laser wavelength/power, grating, objective, integration time,
+  accumulations, operator or acquisition timestamp.
+- The only metadata captured today is filename-derived (sample id, group,
+  position — `sample_id_helpers.py`) and filesystem-derived (creation and
+  modification times, file size — `imports/files/metadata.py`). File mtimes are
+  an unreliable proxy for acquisition time.
+- The repo's `examples/` directory contains only PNGs, not raw data.
+
+**Consequences for the plan:**
+
+- The TOML sidecar plus project defaults (§4) become the **primary** source of
+  acquisition metadata, not a fallback; header extraction becomes a
+  format-dependent bonus for instrument-native or headered exports
+  (Renishaw/WITec/Horiba formats would each need their own reader plugin).
+- Acquisition settings stay nullable in the catalog; export profiles must
+  tolerate their absence.
+- Characterization tests (blueprint phase 0) will need the golden metadata to
+  come from a sidecar written for the fixtures, not from the files.
