@@ -68,10 +68,16 @@ domain function driven by a ratio spec. See §13 for the change log.
 | Data classes | attrs and cattrs (not pydantic) | Decided |
 | Web app | Django 6, background work via the tasks framework | Decided (later phase) |
 | Engines | lmfit-based and scipy-based both supported, as plugins | Decided |
-| First EIS engine | impedance.py behind a tight pin | Leaning, to confirm |
-| External code | Depend through adapters; vendor selectively (readers only, to start) | Leaning |
+| First EIS engine | impedance.py behind a tight pin | Decided |
+| External code | Depend through adapters; vendor selectively (readers only) | Decided |
 | Plugin registration | Explicit list in settings, like `INSTALLED_APPS` | Recommended |
-| Django optional or required | See §12 open decisions | Open |
+| Django optional or required | Optional extra (`[catalog]`); compute core without Django | Decided |
+| Python floor | 3.12 (Django 6 requirement) | Decided |
+| Parquet layout | Batched dataset files by kind and date | Decided |
+| Engine version in run identity | Recorded on every run, not hashed | Decided |
+| Engine isolation | Separate environment/subprocess when dependency pins conflict | Decided |
+| Processed datasets and fitted curves | Stored (accepted file-count cost) | Decided |
+| Retry policy for `failed` runs | New run hash (new options hash) | Decided |
 
 ## 4. Architecture
 
@@ -141,8 +147,7 @@ Mapping from `dev-081`:
   checksum** separately for integrity.
 - **Run hash:** hash of (input dataset ids, model spec hash, options hash
   including weighting, engine name).
-- **Engine version:** recorded on every run, not part of the hash (policy to
-  confirm, §12).
+- **Engine version:** recorded on every run, not part of the hash (settled, §12).
 - **Spec hashes** use canonical JSON via cattrs: fully unstructured (no
   omit-if-default, which would change old hashes when defaults change), sorted
   keys, a schema version and the type name in the payload, and
@@ -207,7 +212,8 @@ class ArrayStore(Protocol):
 3. Write Parquet to a temp file and **rename it atomically**.
 4. Write parameters and metrics, and mark the run `success` **last**, so
    success implies the data exists.
-5. Define what a retry of a `failed` hash does (§12).
+5. A retry of a `failed` run hash produces a **new run hash** (new options
+   hash); the failed row is kept as history, never overwritten (§12).
 
 This is what makes at-least-once task execution safe: a second execution of the
 same run hash claims-or-joins instead of duplicating work.
@@ -336,7 +342,7 @@ compatible with calling them as dependencies; keep notices if code is copied.
   `OPTIONS`/pragmas, short write transactions, and workers that compute first
   and write once. Move to Postgres when concurrency demands it.
 - **Python floor:** Django 6.0 needs Python 3.12+, while the package currently
-  allows 3.11. Raise the floor or guard the catalog extra with a marker (§12).
+  allows 3.11. The floor is raised to 3.12 (settled, §12).
 
 ## 10. Testing strategy
 
@@ -369,20 +375,36 @@ compatible with calling them as dependencies; keep notices if code is copied.
 **Avoid designing the abstraction from one example:** finish phase 1 against the
 contract, then let phase 4 (EIS) test it before generalizing the UI.
 
-## 12. Open decisions and risks
+## 12. Decisions (settled) and risks
 
-| # | Decision | Notes |
-| --- | --- | --- |
-| 1 | Django as optional extra versus hard dependency | Recommended: optional extra; alternatively two distributions (compute core, and catalog plus web). Not yet decided |
-| 2 | Framework name and package split | raman-fitting could become one plugin of a broader framework; structuring as `plugins/raman` makes that a file move |
-| 3 | Engine version in run identity | Recommended: record it, do not hash it |
-| 4 | Production task backend | Verify SQLite support; Postgres removes the constraint |
-| 5 | Parquet layout | Batched dataset files recommended over one file per entity |
-| 6 | Python floor | 3.12 if Django is required for the web extra |
-| 7 | Vendoring scope | Readers only, to start |
-| 8 | Engine isolation | Subprocess or separate environment when dependency pins conflict |
-| 9 | Whether processed datasets and fitted curves are stored or recomputed | Trade-off between reproducibility guarantees and file count |
-| 10 | Retry policy for `failed` runs | Define whether a retry of the same run hash overwrites the failure or requires a new options hash |
+All formerly open decisions are settled as of this revision:
+
+1. **Django is an optional extra** (`raman-fitting[catalog]`); the compute core
+   installs without Django. The CLI bootstraps `django.setup()` lazily for
+   catalog commands.
+2. **The name stays `raman-fitting`.** Structuring engines under
+   `plugins/raman` keeps a later split into a broader framework a file move,
+   not a redesign.
+3. **Engine version is recorded on every run, never hashed** into the run
+   identity, so engine patch releases do not fork run hashes.
+4. **SQLite first.** Postgres remains a settings change for later; the
+   production task backend must still be verified for SQLite support at
+   integration time (§9).
+5. **Batched dataset files** by kind and date in the array store.
+6. **Python floor is 3.12**, satisfying Django 6.0.
+7. **Vendoring scope is readers only** (stable, pure functions without
+   numerical policy); everything else stays a dependency behind the adapter.
+8. **Engine isolation:** when a plugin's dependency pins conflict, run it in a
+   separate environment or subprocess — the contract passes plain data, so this
+   is contained.
+9. **Processed datasets and fitted curves are stored**, not recomputed on
+   read; the file-count cost is accepted, and batched files (decision 5)
+   mitigate it.
+10. **Retries of `failed` runs use a new run hash** (new options hash); failed
+    rows are retained as history.
+
+Remaining verification items (not decisions): production task backend SQLite
+support, and numerical-drift monitoring for third-party engines.
 
 Known risks: the contents of PR #28 are unverified from the review side (this
 blueprint's `dev-081` assessment is firsthand from a repository clone); young
@@ -405,3 +427,9 @@ scope creep beyond Raman and one EIS engine.
 | 9 | Separate FitMetric table; no init value/expr on parameters | Metrics folded into `FitRun`; parameters gained init value, expr, unit, scope |
 | 10 | Pydantic specs and settings | attrs and cattrs equivalents |
 | 11 | Spectra only | Datasets with declared kinds; engines as plugins |
+
+Revision 2.1 additionally settled all ten formerly open decisions (§12):
+Django as an optional extra, name stays `raman-fitting`, engine version recorded
+not hashed, SQLite first, batched Parquet files, Python 3.12 floor, readers-only
+vendoring, separate-environment engine isolation, processed datasets and fitted
+curves stored, and new run hashes for retries of failed runs.
