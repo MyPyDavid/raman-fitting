@@ -1,10 +1,18 @@
 # raman-fitting v2 — Architecture Blueprint
 
-Status: draft for discussion
+Status: draft 2, revised after design review (29 November 2026)
 Context: PR #28 (`dev-081`) restructured the package but is unfinished. This blueprint
-defines the target design for a modern 1.0: a django-app-style package with a
-relational catalog (SQLite via Django), a columnar array store (Parquet), and an
-optional web layer with background fitting tasks.
+defines the target design for a modern 1.0: a general-purpose framework for
+reproducible non-linear fitting of spectra, with Raman peak fitting as the first
+engine and a Django-app-style structure, a relational catalog (SQLite), a columnar
+array store (Parquet), a CLI now, and a web app with background fitting tasks later.
+
+**Revision 2 changes** (from the review): product scope broadened to a general
+fitting framework with engines as plugins; attrs/cattrs replace pydantic for domain
+specs; recipe-based dataset identity with parent tracking; integer primary keys with
+unique hash columns; ports-and-adapters layering enforced by import-linter; atomic
+run claiming; batched Parquet layout; metrics folded into `FitRun`; peak ratios as a
+domain function driven by a ratio spec. See §13 for the change log.
 
 ---
 
@@ -12,355 +20,388 @@ optional web layer with background fitting tasks.
 
 **Goals**
 
-- Batch processing and deconvolution of Raman spectra, reproducible and auditable:
-  every fit result traces back to the exact input data, preprocessing pipeline and
-  model specification that produced it.
-- Sample/measurement metadata and fit metadata in a relational database.
-- Spectra and fitted curves as columnar data, queryable across thousands of files.
-- A web app later, on the same domain code the CLI uses.
+- A general, modern framework for reproducible non-linear fitting of spectra.
+  Raman peak fitting is engine #1 (plugin). Electrochemical impedance
+  spectroscopy (EIS) via impedance.py is engine #2, which tests whether the
+  plugin contract is really general.
+- Every fit result traces back to the exact input datasets, preprocessing
+  pipeline, model specification and engine that produced it.
+- Sample/measurement metadata and fit metadata in a relational catalog
+  (SQLite via the Django ORM; Postgres later by settings change).
+- Spectra and fitted curves as columnar data (Parquet), queried with Polars and
+  optionally DuckDB. Neither is ever the system of record.
+- A CLI now; a web app with background fitting tasks later, calling the same
+  service functions.
 - The scientific core stays installable and usable **without** Django.
 
 **Non-goals (for 1.0)**
 
 - Multi-user, multi-tenant hosting (Postgres migration is a settings change later).
 - Live instrument acquisition / streaming.
-- Replacing lmfit with a custom optimizer.
+- A shared solver layer (lmfit-based and scipy-based engines are both just
+  engines; introduce a `Solver` abstraction only when a native engine needs it).
+- Entry-point plugin discovery for third parties (explicit settings list first;
+  revisit only if external plugins actually appear).
 
----
+## 2. Starting point and branch policy
 
-## 2. High-level architecture
+- The package today indexes data files, parses sample ID and position from
+  filenames, averages positions per sample, preprocesses, fits peak models with
+  lmfit and exports plots and Excel files. MIT licensed.
+- PR #28 (`dev-081`) is a large unfinished refactor: src-layout with `config/`,
+  `imports/`, `models/`, `processing/`, `delegators/`, `exports/` and a Typer
+  CLI; a mix of pydantic and attrs; `delegators/` mixing orchestration, result
+  models and wiring; tablib as the index/persistence layer; a spectrum hash
+  built by joining floats into a string. **Strengths worth keeping:** the file
+  parsers and the processing functions are already well factored.
+- **Branch policy:** tag `main` as the legacy line; start v2 from the *content*
+  of `dev-081`, not its git history (it has no merge-base with `main`).
 
-Four layers; dependencies point strictly downward.
+## 3. Decisions and positions
+
+| Topic | Position | Status |
+| --- | --- | --- |
+| Product scope | General-purpose framework; Raman is plugin #1 | Decided |
+| Catalog database | SQLite via Django ORM; Postgres later by settings change | Decided |
+| Array storage | Parquet, immutable and append-only, batched files | Recommended |
+| Query layer | DuckDB and Polars, optional, never the system of record | Recommended |
+| Data classes | attrs and cattrs (not pydantic) | Decided |
+| Web app | Django 6, background work via the tasks framework | Decided (later phase) |
+| Engines | lmfit-based and scipy-based both supported, as plugins | Decided |
+| First EIS engine | impedance.py behind a tight pin | Leaning, to confirm |
+| External code | Depend through adapters; vendor selectively (readers only, to start) | Leaning |
+| Plugin registration | Explicit list in settings, like `INSTALLED_APPS` | Recommended |
+| Django optional or required | See §12 open decisions | Open |
+
+## 4. Architecture
+
+Adapters implement protocols defined by the domain, so dependencies point
+inward. Enforce this mechanically with **import-linter contracts** (core and
+domain must not import Django; only `catalog/` touches the ORM; only
+`arraystore/` touches Parquet).
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│  interfaces:  cli/ (Typer)          web/ (Django)        │
-├──────────────────────────────────────────────────────────┤
-│  services:    fitting/  exports/  analysis (DuckDB)      │
-├──────────────────────────────────────────────────────────┤
-│  domain:      samples/  spectra/  processing/ peakmodels/│
-├──────────────────────────────────────────────────────────┤
-│  core/ (types, hashing, settings, region definitions)    │
-├──────────────────────────────────────────────────────────┤
-│  persistence:  catalog/ (Django ORM, SQLite)             │
-│                arraystore/ (Parquet)                     │
-└──────────────────────────────────────────────────────────┘
+interfaces   cli/   web/ (Django project, later)
+services     fitting/  exports/  analysis (DuckDB)
+domain       samples/  datasets/  processing/  specs  engines/ (protocol + registry)
+core         types, hashing, config, cattrs converter, errors
+adapters     catalog/ (Django ORM, SQLite)   arraystore/ (Parquet)   plugins/*
 ```
 
-Rules:
-
-- `core/` and the domain apps import **no Django, no Django settings**, and no
-  persistence code. They define repository *protocols* (interfaces).
-- `catalog/` (a Django app) implements the repository protocols with the ORM.
-  It is the only code that imports Django models.
-- `arraystore/` is the only code that reads/writes Parquet.
-- DuckDB is a **query engine, not the storage engine**: it reads Parquet directly
-  and can `ATTACH` the SQLite catalog for cross-store joins. It is an optional
-  dependency used by `exports/` and analysis commands only.
-- Both the CLI and the web app call the same service functions
-  (e.g. `fitting.services.run_fit`). A web task is a thin wrapper around a service.
-
----
-
-## 3. Package layout
+Package layout:
 
 ```
-src/raman_fitting/
-  core/          # RegionNames, region limits, shared types, hashing, errors,
-                 # pydantic-settings, package version
-  samples/       # SampleMetaData, filename parsing, sample/measurement domain
-                 # logic; repository protocols
-  spectra/       # file readers/parsers (from imports/spectrum/fileparsers),
-                 # Spectrum domain object, SpectrumStore protocol
-  processing/    # named pipeline steps: despike, window, baseline, normalize,
-                 # filter; PipelineSpec + registry; pipeline hashing
-  peakmodels/    # ModelSpec (pydantic, serializable), peak registry,
-                 # ModelSpec -> lmfit.Model builder
-  fitting/       # FitRun orchestration, lmfit adapter, parameter/ratio
-                 # computation, services (run_fit, run_batch)
-  exports/       # plots, Excel/CSV/Parquet export, reports; built from
-                 # catalog/arraystore queries
+src/<framework>/
+  core/          # shared types, hashing, attrs config, cattrs converter, errors
+  datasets/      # Dataset domain object, kinds, parents, repository protocols
+  samples/       # sample/measurement domain, filename parsing (from dev-081)
+  processing/    # pipeline steps (tagged union), registry, PipelineSpec
+  specs/         # PeakSpec, ParamSpec, ModelSpec, ratio spec; hashing
+  engines/       # FitEngine protocol, EngineConfig, registry
+  fitting/       # run services (run_fit, run_batch), orchestration
+  exports/       # plots, Excel/CSV/Parquet export, reports; built from queries
   catalog/       # Django app: models, migrations, admin, repositories
-  arraystore/    # Parquet writer/reader, path layout, DuckDB query helpers
+  arraystore/    # Parquet writer/reader, layout resolution, DuckDB helpers
   cli/           # Typer app
-  web/           # Django *project* later: settings, views, templates, tasks.py
+  web/           # Django project, later: settings, views, templates, tasks.py
+  plugins/
+    raman/           # engine #1: lmfit peak models
+    eis_impedance/   # engine #2: adapter around impedance.py
 ```
 
-This maps the good parts of `dev-081` onto the new shape:
+A plugin app mirrors a Django app: `config.py` (the `EngineConfig`), `readers.py`,
+`specs.py` (not `models.py`, to avoid clashing with Django models), `engine.py`,
+`pipelines.py`, `defaults/`, and an optional `web/` for templates and forms.
 
-| dev-081 module                          | v2 home                          |
-|-----------------------------------------|----------------------------------|
-| `imports/spectrum/fileparsers/*`        | `spectra/` (keep as-is, well factored) |
-| `imports/samples/`, `imports/files/`    | `samples/`                       |
+The CLI and the web app call the same service functions (for example
+`fitting.services.run_fit`). A web task is a thin wrapper around a service.
+
+Mapping from `dev-081`:
+
+| dev-081 module | v2 home |
+| --- | --- |
+| `imports/spectrum/fileparsers/*` | `plugins/raman/readers.py` (keep as-is, well factored) |
+| `imports/samples/`, `imports/files/` | `samples/` |
 | `imports/files/index/*` + `utils/loaders.py`, `utils/writers.py` (tablib) | deleted; replaced by `catalog/` |
-| `processing/*`                          | `processing/` (steps become named pipeline stages) |
-| `models/deconvolution/*` (BasePeak, BaseLMFitModel) | `peakmodels/` (classes → data specs) |
-| `models/fit_models.py`, `post_deconvolution/*` | `fitting/`               |
-| `delegators/*`                          | deleted; orchestration moves to `fitting/services.py` and `cli/` |
-| `exports/*`                             | `exports/` (rebuilt on queries)  |
-| `interfaces/typer_*`                    | `cli/`                           |
+| `processing/*` | `processing/` (steps become typed pipeline stages) |
+| `models/deconvolution/*` (BasePeak, BaseLMFitModel) | `specs/` + `plugins/raman/` (classes → data specs) |
+| `models/fit_models.py`, `post_deconvolution/*` | `fitting/`, `plugins/raman/` |
+| `delegators/*` | deleted; orchestration moves to `fitting/services.py` and `cli/` |
+| `exports/*` | `exports/` (rebuilt on queries) |
+| `interfaces/typer_*` | `cli/` |
 
----
+## 5. Data and storage
 
-## 4. Distribution and dependency strategy
+### 5.1 Identity and hashing
 
-**Decision (recommended): one distribution, Django as an optional extra.**
-
-- `pip install raman-fitting` → core compute, no Django. CLI `run`, `parse`,
-  model inspection work standalone; results go to Parquet + a lightweight JSON
-  sidecar, or require a catalog only for the persistence commands.
-- `pip install raman-fitting[catalog]` → adds Django; enables `catalog` commands
-  (`index`, `show`, `results`), the admin, and the web app.
-
-The CLI bootstraps Django lazily:
-
-```python
-def setup_catalog():
-    import django
-    from raman_fitting.catalog import settings as cat_settings
-    import os
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", cat_settings.SETTINGS_MODULE)
-    django.setup()
-```
-
-Catalog commands print a hint (`pip install raman-fitting[catalog]`) when Django
-is missing, instead of crashing on import.
-
-Rationale: existing users keep a dependency-light package; the web app gets the
-Django ORM, migrations and admin; the catalog schema is defined exactly once.
-The alternative (hard Django dependency) is simpler but punishes library users;
-two separate distributions double the release work for little gain at this size.
-
----
-
-## 5. Data model
-
-### 5.1 Identity is content-addressed
-
-- `measurement_hash` = SHA-256 of the source file bytes → dedup on ingest.
-- `spectrum_id` = SHA-256 of (measurement_hash, region, kind, pipeline_hash,
-  array bytes) → processed spectra are reproducible and cacheable.
-- `run_hash` = SHA-256 of (spectrum_id, model_spec_hash, fit_kwargs hash) →
-  fits are **idempotent**: re-running an interrupted or repeated fit finds the
-  existing result. This is what makes at-least-once task execution safe.
-- `pipeline_hash`, `model_spec_hash` = SHA-256 of canonical JSON of the spec.
-
-Array bytes hashing: `hashlib.sha256(arr.tobytes())` on float64 arrays with
-fixed dtype/endianness (replaces the float-string join in `dev-081`).
+- **Raw dataset id:** hash of the source file bytes.
+- **Derived dataset id:** hash of (parent dataset ids, pipeline hash). Identity
+  comes from the *recipe*, not the output bytes, so a numpy or scipy upgrade
+  that flips a last bit does not create duplicate datasets. Store an **array
+  checksum** separately for integrity.
+- **Run hash:** hash of (input dataset ids, model spec hash, options hash
+  including weighting, engine name).
+- **Engine version:** recorded on every run, not part of the hash (policy to
+  confirm, §12).
+- **Spec hashes** use canonical JSON via cattrs: fully unstructured (no
+  omit-if-default, which would change old hashes when defaults change), sorted
+  keys, a schema version and the type name in the payload, and
+  `converter=float` on numeric fields so `1` and `1.0` hash identically.
 
 ### 5.2 Catalog (Django models on SQLite)
 
-```
-Sample            sample_id (unique), group_name, substrate, notes, created_at
-Measurement       sample FK, position, source_path, file_hash (unique),
-                  filetype, instrument_meta (JSON), acquired_at, created_at
-Spectrum          id = spectrum_hash (PK), measurement FK, kind
-                  (raw|processed|baseline|...), region, n_points,
-                  x_min, x_max, pipeline FK (null for raw), parquet_path,
-                  created_at
-PipelineSpec      name, version, steps (JSON), hash (unique)
-ModelSpec         name, version, region, peaks (JSON), hash (unique)
-FitRun            run_hash (unique, PK), spectrum FK, model_spec FK,
-                  status (pending|running|success|failed), fit_kwargs (JSON),
-                  lmfit_version, scipy_version, numpy_version,
-                  started_at, finished_at, message
-FitParameter      run FK, component (peak name), name, value, stderr,
-                  min, max, vary
-FitMetric         run FK, success, nfev, chi2, redchi, aic, bic
-```
+Use **integer primary keys with a unique hash column**. String primary keys
+bloat every foreign key, and the parameter table will be by far the largest.
 
-Peak ratios (D/G, D′/G, …) are **derived**: expose them as SQL views or compute
-in queries/exports, not as stored columns. If they later become a bottleneck,
-materialize them as a `PeakRatio` table populated from `FitParameter`.
+| Table | Notes |
+| --- | --- |
+| Sample | sample id, group, notes |
+| Measurement | technique, sample, position, file record |
+| FileRecord | content hash, path **relative to a data root** (never absolute) |
+| Dataset | hash, kind, parents (many-to-many), recipe hash, array checksum, point count; kinds such as raw, processed, averaged |
+| PipelineSpec | name, version, steps JSON, hash |
+| ModelSpec | engine, name, version, spec JSON, hash |
+| FitRun | run hash, engine, engine version, status, options JSON, metric columns (chi², reduced chi², AIC, BIC, nfev), diagnostics JSON, library versions, timestamps |
+| FitRunInput | run, dataset, order, role (a run can take several datasets) |
+| FitParameter | run, optional dataset, scope (global or local), component, name, value, stderr, **init value, min, max, vary, expr, unit** |
 
 Notes:
 
-- lmfit `ModelResult` objects are *not* pickled into the DB. Everything needed
-  to reconstruct the fit (params, metrics, versions, spec hash) is stored
-  relationally; curves go to Parquet. This avoids pickling lmfit internals and
-  keeps the catalog diffable/queryable.
-- Django `JSONField` works on SQLite (json1 extension, enabled in Django's
-  bundled-support matrix).
+- **Averaged spectra are first-class derived datasets with several parents.**
+  The original package averages positions per sample, and that average is
+  usually what gets fitted. A run's inputs are a list (`FitRunInput`), not a
+  single spectrum reference.
+- Fit metrics are folded into `FitRun` (one row per run). Parameters stay
+  separate because there are many per run.
+- lmfit result objects are never pickled. Parameters, metrics and versions are
+  stored relationally; curves go to the array store.
+- **Peak ratios (D/G and so on) are computed by a domain function**, ideally
+  driven by a small ratio spec, and exported or stored with that spec's hash.
+  SQL views would duplicate the logic, and Django does not manage views
+  natively.
 
 ### 5.3 Array store (Parquet)
 
-Layout, one file per logical entity, immutable and append-only:
-
-```
-datastore/
-  spectra/raw/<spectrum_hash>.parquet
-  spectra/processed/<spectrum_hash>.parquet
-  fits/<run_hash>/data.parquet        # columns: x, y_obs, y_fit, residual,
-                                      #          component (null = total)
-```
-
-- One file per spectrum/run keeps the catalog row (`parquet_path`) the single
-  source of truth for lookup — no hive-partition ambiguity. Files are never
-  edited; reruns write new content under a new content hash.
-- Rows are in tidy long format; DuckDB/Polars pivot to wide on demand.
-- For very large batch sets (10⁵+ spectra), add hive partitioning
-  (`kind=/date=`) as a later optimization; the `arraystore` API hides it.
-
-`arraystore` API (used by domain services, never by Django):
+- Tidy long format; DuckDB and Polars pivot on demand.
+- **`ArrayStore` resolves an id to a location. The catalog does not store
+  paths**, so the physical layout can change in one place.
+- **Batched dataset files by kind and date** — one directory per run scales
+  with spectra × regions × models and reaches very large file counts early.
+- Fitted curves and processed datasets are recomputable; treat them as an
+  **optional cache** unless a hard reproducibility guarantee for them is
+  wanted. Raw spectra in Parquet duplicate the original files; treat that as a
+  cache too.
 
 ```python
 class ArrayStore(Protocol):
-    def write_spectrum(self, spectrum_id: str, df: pl.DataFrame) -> str: ...
-    def read_spectrum(self, spectrum_id: str) -> pl.DataFrame: ...
-    def write_fit_curves(self, run_hash: str, df: pl.DataFrame) -> str: ...
-    def read_fit_curves(self, run_hash: str) -> pl.DataFrame: ...
+    def resolve(self, dataset_id: str) -> Path: ...
+    def write(self, dataset_id: str, df: pl.DataFrame, kind: DatasetKind) -> Path: ...
+    def read(self, dataset_id: str) -> pl.DataFrame: ...
 ```
 
-### 5.4 Query layer (DuckDB + Polars, optional)
+### 5.4 Run lifecycle (idempotency under at-least-once tasks)
 
-```sql
-ATTACH 'catalog.sqlite' AS cat (TYPE sqlite);
-SELECT m.sample_id, p.value AS d_g_ratio
-FROM cat.catalog_fitparameter p
-JOIN cat.catalog_fitmetric ft ON ft.fitrun_id = p.fitrun_id ...
-```
+1. **Claim the run** with an atomic get-or-create on the unique run hash and a
+   status transition (not just "check if it exists").
+2. Compute.
+3. Write Parquet to a temp file and **rename it atomically**.
+4. Write parameters and metrics, and mark the run `success` **last**, so
+   success implies the data exists.
+5. Define what a retry of a `failed` hash does (§12).
 
-Typical uses: cross-spectrum aggregates (mean intensity over positions of a
-sample), param tables for export, ad-hoc analysis notebooks. Polars (lazy)
-does the transforms; `.to_numpy()` at the lmfit boundary; `.to_pandas()`
-offered for user convenience.
+This is what makes at-least-once task execution safe: a second execution of the
+same run hash claims-or-joins instead of duplicating work.
 
----
+## 6. Domain design
 
-## 6. Domain apps
+- **Specs are frozen attrs classes** (`PeakSpec`, `ParamSpec`, `ModelSpec`,
+  `PipelineSpec`) with attrs validators. cattrs does JSON and TOML
+  (de)serialization and is strict by default, which suits hashed specs.
+- **Pipeline steps are a tagged union of typed step classes**, not a name plus
+  a dictionary. Two kinds of steps: *transform* (despike, window, baseline,
+  normalize, filter) and *validate* (for example a Kramers-Kronig check),
+  where a validate step stores a report on the run instead of producing a
+  dataset.
+- **Region splitting is the output of a window step**, so there is one
+  definition of region (replaces `models/splitter.py`).
+- **Settings** come from a small attrs config structured by cattrs from
+  defaults, then a TOML file, then environment variables (replaces
+  pydantic-settings).
+- **Classes holding a DataFrame** use `eq=False` and are identified by their id.
+- **Django models stay separate from domain classes.** Repositories convert
+  between them; domain code never imports Django.
+- **Orchestration** that lived in `delegators/` moves into explicit services
+  plus thin CLI argument handling.
 
-### 6.1 `processing/` — explicit pipelines
+## 7. The engine and plugin framework
 
-Each step is a named, parameterized, registered transform:
+Unify the **job and result envelope**, not the model languages. Candidate EIS
+packages share almost nothing at the API level.
 
 ```python
-class PipelineStep(BaseModel):
-    name: Literal["despike", "window", "baseline", "normalize", "filter"]
-    params: dict[str, Any]
-
-class PipelineSpec(BaseModel):
-    name: str
+@define(frozen=True)
+class EngineConfig:
+    name: str                          # e.g. "eis.impedance_py"
     version: str
-    steps: list[PipelineStep]
+    dataset_kinds: tuple[DatasetKind, ...]
+    model_spec: type                   # attrs class, opaque to the core
+    adapter: type["FitEngine"]
+    citation: str | None = None
+
+class FitEngine(Protocol):
+    def validate(self, model, datasets) -> list[Issue]: ...
+    def fit(self, datasets: Sequence[Dataset], model, options: Mapping) -> FitOutcome: ...
+    def predict(self, model, params, x) -> Dataset: ...
 ```
 
-- `processing.registry` maps `name → callable(df, params) -> df` operating on a
-  Polars DataFrame (numpy inside each step where scipy needs it).
-- The pipeline hash is stamped on every processed spectrum, so "what processing
-  produced this?" is answerable from the catalog.
-- Port `dev-081` `processing/*` functions into steps; keep their algorithms
-  unchanged initially (validated by characterization tests).
+- **Registration** is an explicit list in settings, like `INSTALLED_APPS`.
+  Entry-point discovery can come later, if ever.
+- **DatasetKind** declares column names, units and a default plot type
+  (XY, Nyquist, Bode), so generic UI views work without engine-specific code.
+- **FitOutcome** carries parameters, metrics, curves, diagnostics and warnings
+  in one normalized shape.
+- **Normalization:** parameters use one `ParamValue` shape; where an engine
+  gives only a covariance matrix, stderr is the square root of its diagonal.
+- **Common metrics are computed in the core** from observed values, fitted
+  values and the number of free parameters, so they are comparable across
+  engines. Engine-native extras go in diagnostics.
+- **Weighting is explicit** in the run options and recorded. For complex
+  impedance, define the residual convention (stacked real and imaginary parts)
+  once.
+- **Citations:** each plugin declares a citation string, shown in exports and
+  the UI.
+- **Dependencies:** each plugin is an optional extra. If an engine's pins
+  conflict, the adapter can later run it in a subprocess or separate
+  environment, since the contract passes plain data.
 
-### 6.2 `peakmodels/` — models as data, not classes
+## 8. EIS: impedance.py first
 
-`dev-081`'s `BasePeak`/`BaseLMFitModel` class hierarchy becomes a pydantic spec:
+**Why impedance.py:** latest PyPI release 1.7.1; small code base (wheel ≈ 48 kB);
+MIT licensed; importers for many instrument vendors; custom circuit elements via a
+decorator; basinhopping global optimization; fitting built on
+`scipy.optimize.curve_fit`; other projects (nleis.py) build on it.
 
-```python
-class PeakSpec(BaseModel):
-    name: str                 # "D", "G", "Dprime"
-    lineshape: Literal["lorentzian", "gaussian", "voigt", "pseudovoigt"]
-    center: ParamSpec         # init, min, max, vary
-    sigma: ParamSpec
-    amplitude: ParamSpec
+**Caveat:** function signatures are stable, but numbers have changed between
+versions (a TLMQ equation change, a Randles circuit bug fix, an earlier breaking
+change to the Gerischer element). For a reproducibility-focused framework, silent
+numerical drift is the real risk.
 
-class ModelSpec(BaseModel):
-    name: str                 # "first_order_2peaks"
-    version: str
-    region: RegionNames
-    peaks: list[PeakSpec]
-    include_substrate: bool = False
-```
+**Depend, vendor, or hybrid:** **depend** on it behind an adapter with a tight
+range (for example `>=1.7,<1.8`). Vendoring would mean inheriting maintenance,
+missing upstream fixes, diverging from nleis.py and carrying MIT notice
+obligations. The adapter is the only module that imports it, so replacing or
+vendoring later is contained. **Good vendoring candidates** are stable, pure
+functions with no numerical policy — mainly the file readers. A native EIS engine
+validated by differential tests against impedance.py is a later option if needed.
 
-A small builder (`spec_to_lmfit(spec) -> lmfit.Model`) constructs the composite
-model, replacing `lmfit_parameter.construct_lmfit_model_from_components`.
-Default model definitions live as TOML/Python specs in `peakmodels/definitions/`,
-replacing `config/default_models`. Because specs are serializable and hashed,
-the catalog can always answer "which model version produced this result".
+**Adapter sketch** (to confirm against its documentation): the EIS spec holds a
+circuit string, initial values, bounds, fixed values and fit options plus
+weighting. The adapter builds a fresh estimator per run, converts fitted
+parameters and confidence estimates to the normalized shape, and computes fitted
+curves and residuals itself.
 
-### 6.3 `fitting/` — services and orchestration
+**Deferred engines:**
 
-```python
-def run_fit(spectrum_id, model_spec_hash, fit_kwargs) -> FitOutcome:
-    # 1. resolve catalog rows (spectrum, model spec)
-    # 2. short-circuit if run_hash exists with status=success (idempotency)
-    # 3. load arrays from arraystore, build lmfit model, fit
-    # 4. write curves to arraystore, params/metrics to catalog
-```
+- *EISFitpython* fits several spectra at once against one chi-square cost
+  function with global and local parameters. No other engine offers that, and it
+  is a small project, so pin versions. The contract already allows it (several
+  input datasets, parameter scope); a stub test is enough for now.
+- *PyEIS* is lmfit-based with 26 built-in circuits and Kramers-Kronig
+  validation, but it is notebook-oriented and its declared dependency lower
+  bounds are old, so test compatibility with current numpy and pandas before
+  committing.
 
-`run_batch(selection)` iterates over a sample/region selection. Port
-`calculate_params.py` / `parameter_ratio_funcs.py` here as pure functions over
-`FitParameter` rows. The `delegators/` layer of `dev-081` dissolves into these
-services plus CLI argument handling.
+Licenses: MIT for impedance.py and EISFitpython, Apache-2.0 for PyEIS. All are
+compatible with calling them as dependencies; keep notices if code is copied.
 
----
-
-## 7. Web layer (later phase)
+## 9. Web layer and background tasks
 
 - Django **project** in `web/` (settings, urls, templates) plus `tasks.py` in
   the relevant apps. The `catalog/` app is independent of the project so the
   CLI can mount it.
-- Admin gives free browsing of samples, measurements, runs and parameters —
-  an early, cheap win; consider shipping the admin before custom views.
+- **Admin first:** free browsing of samples, datasets, runs and parameters —
+  an early, cheap win before custom views. Later, generic views are driven by
+  `DatasetKind` (plot types), so no engine-specific views.
 - **Tasks (Django 6 tasks framework):**
-  - Django 6.0 ships only `ImmediateBackend` and `DummyBackend`
-    (dev/test). Production needs a third-party backend + worker process.
-  - SQLite has no `SELECT … FOR UPDATE SKIP LOCKED`; verify the chosen
-    backend's SQLite fallback (django-ox documents a compare-and-set fallback;
-    django-database-task lists only PostgreSQL/MySQL). Re-evaluate at
-    integration time — these packages are young.
-  - Fits are CPU-bound: run several worker processes with concurrency 1
-    (thread pools only help I/O-bound work).
-  - Tasks must be idempotent; `run_fit(run_hash)` is idempotent by design
-    (§5.1), so at-least-once execution is safe.
-- **SQLite operations:** enable WAL mode and a generous busy timeout via
-  Django's `OPTIONS`/pragmas; keep write transactions short; workers compute
-  first and write once at the end. Move to Postgres (settings + re-migrate)
-  when concurrency demands it.
+  - Django 6.0 ships only `ImmediateBackend` and `DummyBackend` (dev/test).
+    Production needs a third-party backend and a separate worker process.
+  - SQLite lacks `SELECT … FOR UPDATE SKIP LOCKED`. One backend documents a
+    compare-and-set fallback that works on SQLite; another lists only
+    PostgreSQL and MySQL. These packages are young — verify at integration
+    time.
+  - Fits are CPU-bound: run several worker processes with concurrency 1 rather
+    than relying on a thread pool.
+  - Tasks must be idempotent, which the run lifecycle (§5.4) provides.
+- **SQLite operations:** WAL mode, a generous busy timeout via Django's
+  `OPTIONS`/pragmas, short write transactions, and workers that compute first
+  and write once. Move to Postgres when concurrency demands it.
+- **Python floor:** Django 6.0 needs Python 3.12+, while the package currently
+  allows 3.11. Raise the floor or guard the catalog extra with a marker (§12).
 
----
+## 10. Testing strategy
 
-## 8. Testing strategy
+- **Characterization tests first** on the bundled example data, with tolerances
+  that allow cross-platform float differences. Golden fit parameters are the
+  safety net for the migration.
+- Unit tests per app mirroring the layout; reuse the existing parser tests.
+- Repository tests against file-based SQLite and a temporary Parquet directory;
+  migration tests.
+- **Idempotency:** run the same fit twice, assert one run row; simulate a
+  worker dying mid-run.
+- **Hash stability:** round trip through unstructure and structure, and across
+  reruns.
+- **Contract tests** for every adapter against golden results, plus a scheduled
+  run against the newest upstream release to catch numerical drift.
+- **Import-linter check** that core and domain never import Django.
 
-1. **Characterization tests first**: run the existing `make_examples` pipeline
-   on the bundled example data on `dev-081`, snapshot fitted parameters, and
-   assert v2 matches within tolerance. This is the safety net for steps 2–5.
-2. Unit tests per app mirroring the layout; parser tests reused from
-   `dev-081` `tests/`.
-3. Repository tests run against an in-memory/file SQLite and a tmp Parquet dir.
-4. Idempotency test: run the same fit twice, assert one `FitRun` row.
-5. Pipeline tests assert hashes are stable across reruns.
+## 11. Way forward
 
----
+| Phase | Work | Exit gate |
+| --- | --- | --- |
+| 0. Decide and freeze | Settle the open decisions; tag `main` as legacy; start v2 from `dev-081` content; characterization tests on the bundled example data | Golden fit parameters recorded, tolerances set |
+| 1. Core with Raman as engine #1 | Core types, cattrs converter, hashing, sample and filename parsing, readers, processing pipeline, `ModelSpec` and lmfit builder, `FitOutcome` | New code reproduces the golden results |
+| 2. Persistence | Array store, catalog app with migrations and admin, repository protocols, run lifecycle | Idempotency and hash-stability tests pass |
+| 3. Services, CLI, exports | `run_fit` and `run_batch`, exports built from queries, deprecation shim for old imports | Release 0.9 |
+| 4. EIS plugin | EIS dataset kind, readers, spec classes, impedance.py adapter, golden tests, CI job against the latest release | Contract holds without changes to the core |
+| 5. Web | Django project, admin first, tasks with a verified backend, generic views driven by dataset kind | Fits run from the browser with idempotent retries |
+| 6. 1.0 and more engines | EISFitpython (global-local), PyEIS if compatible, entry-point discovery if wanted | Public release |
 
-## 9. Migration path
+**Avoid designing the abstraction from one example:** finish phase 1 against the
+contract, then let phase 4 (EIS) test it before generalizing the UI.
 
-1. **Freeze behavior** with characterization tests on example data (§8.1).
-2. Extract `core/`, `samples/` (filename parser first — least risky), and port
-   `spectra/` parsers unchanged.
-3. Introduce `arraystore/` + `Spectrum` behind repository protocols; keep
-   existing in-memory flow working in parallel.
-4. Convert peak classes to `ModelSpec`; verify fitted parameters match the old
-   classes on example data.
-5. Add `catalog/` (Django models, migrations, admin) and `fitting/services.py`;
-   delete `delegators/` and the tablib index.
-6. Rebuild `exports/` on catalog queries; add DuckDB analysis helpers.
-7. Release **0.9** with a deprecation shim for the old import paths, then
-   **1.0** with the web app in a follow-up.
+## 12. Open decisions and risks
 
----
+| # | Decision | Notes |
+| --- | --- | --- |
+| 1 | Django as optional extra versus hard dependency | Recommended: optional extra; alternatively two distributions (compute core, and catalog plus web). Not yet decided |
+| 2 | Framework name and package split | raman-fitting could become one plugin of a broader framework; structuring as `plugins/raman` makes that a file move |
+| 3 | Engine version in run identity | Recommended: record it, do not hash it |
+| 4 | Production task backend | Verify SQLite support; Postgres removes the constraint |
+| 5 | Parquet layout | Batched dataset files recommended over one file per entity |
+| 6 | Python floor | 3.12 if Django is required for the web extra |
+| 7 | Vendoring scope | Readers only, to start |
+| 8 | Engine isolation | Subprocess or separate environment when dependency pins conflict |
+| 9 | Whether processed datasets and fitted curves are stored or recomputed | Trade-off between reproducibility guarantees and file count |
+| 10 | Retry policy for `failed` runs | Define whether a retry of the same run hash overwrites the failure or requires a new options hash |
 
-## 10. Open decisions / risks
+Known risks: the contents of PR #28 are unverified from the review side (this
+blueprint's `dev-081` assessment is firsthand from a repository clone); young
+Django task backends; SQLite writer contention with many workers; numerical
+drift in third-party engines; premature generalization of the plugin contract;
+scope creep beyond Raman and one EIS engine.
 
-| # | Decision | Status |
-|---|----------|--------|
-| 1 | Django optional extra vs hard dependency | **Recommended: optional extra** (`[catalog]`) — confirm |
-| 2 | Task backend for production | Open — young packages; verify SQLite support when integrating; Postgres removes the constraint |
-| 3 | One parquet file per spectrum vs hive-partitioned long tables | Start with per-file; revisit at 10⁵+ spectra |
-| 4 | SQLite vs Postgres start | **SQLite** (Django default, single-file, fine for 1 writer + readers) |
-| 5 | Peak ratio storage (view vs table) | Views first |
-| 6 | DuckDB as required or optional dependency | Optional, used by `exports/` and analysis only |
+## 13. Change log from draft 1
 
-Known risks: young Django task backends; SQLite writer contention with many
-workers (mitigated by WAL + short transactions + idempotent tasks); keeping
-`dev-081`'s rewritten history out of the v2 line (start v2 from `dev-081`
-content, not its git history).
+| # | Draft 1 | Draft 2 |
+| --- | --- | --- |
+| 1 | Spectrum has one measurement; averaged spectra had no home | Derived datasets with several parents; run inputs are a list (`FitRunInput`) |
+| 2 | Spectrum id hashed output array bytes | Recipe-based identity plus a separate array checksum |
+| 3 | Layer diagram contradicted the persistence rules | Redrawn as ports and adapters; enforced with import-linter |
+| 4 | Idempotency by "check if it exists" | Atomic claim, temp-file rename, success written last |
+| 5 | Absolute paths stored in the catalog | Relative paths or ids resolved by the array store |
+| 6 | String primary keys | Integer keys with a unique hash column |
+| 7 | Two persistence modes (sidecar versus catalog) | Pure library API without Django; persistence only through the catalog |
+| 8 | Peak ratios as SQL views | Domain function driven by a ratio spec |
+| 9 | Separate FitMetric table; no init value/expr on parameters | Metrics folded into `FitRun`; parameters gained init value, expr, unit, scope |
+| 10 | Pydantic specs and settings | attrs and cattrs equivalents |
+| 11 | Spectra only | Datasets with declared kinds; engines as plugins |
