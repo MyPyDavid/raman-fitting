@@ -81,6 +81,9 @@ domain function driven by a ratio spec. See §13 for the change log.
 | Processed datasets and fitted curves | Stored (accepted file-count cost) | Decided |
 | Retry policy for `failed` runs | New run hash (new options hash) | Decided |
 | ELN interchange | RO-Crate/.eln export first, import later and narrow; eLabFTW primary, Chemotion after a spike; see [interchange-eln.md](interchange-eln.md) | Recommended |
+| Semantic profiles | Consume user-attached SHACL profiles (e.g. from shacl-graph-editor); no authoring/hosting; pyshacl in the interchange extra only | Decided |
+| NOMAD compatibility | NOMAD Central is the external platform target: generic .eln import first, Metainfo plugin later (phase 4+); see [interchange-eln.md](interchange-eln.md) §16 | Decided (target), spike needed |
+| Person identity | Identifier list (ORCID primary, eduID/EduPersonUniqueID, ROR, ELN-local ids); see [interchange-eln.md](interchange-eln.md) §17 | Decided |
 
 ## 4. Architecture
 
@@ -176,8 +179,8 @@ bloat every foreign key, and the parameter table will be by far the largest.
 | FitRun | run hash, engine, engine version, status, options JSON, metric columns (chi², reduced chi², AIC, BIC, nfev), diagnostics JSON, library versions, timestamps, created-by person, description, notes |
 | FitRunInput | run, dataset, order, role (a run can take several datasets) |
 | FitParameter | run, optional dataset, scope (global or local), component, name, value, stderr, **init value, min, max, vary, expr, unit** |
-| Project | uuid, name, description, keywords, license (SPDX id or URL), publisher/organization, optional funding — crate root and license for ELN export |
-| Person | uuid, name, ORCID (optional), affiliation (optional ROR id), optional contact; roles as creator/operator/agent |
+| Project | uuid, name, description, keywords, license (SPDX id or URL), publisher/organization, optional funding, optional semantic_profile (user-attached SHACL profile) — crate root and license for ELN export |
+| Person | uuid, name, identifiers (list: ORCID primary, eduID/EduPersonUniqueID, ROR, ELN-local ids), optional contact; roles as creator/operator/agent |
 | Instrument | uuid, name, manufacturer, model, serial number, optional persistent identifier, technique |
 | ExternalReference | system (elabftw, chemotion, other), instance base URL, entity type, external id, URL, direction (exported/imported), crate sha256, timestamp, local entity — enables idempotent re-export and origin tracking |
 
@@ -399,7 +402,7 @@ compatible with calling them as dependencies; keep notices if code is copied.
 | 1. Core with Raman as engine #1 | Core types, cattrs converter, hashing, sample and filename parsing, readers, processing pipeline, `ModelSpec` and lmfit builder, `FitOutcome` | New code reproduces the golden results |
 | 2. Persistence | Array store, catalog app with migrations and admin, repository protocols, run lifecycle | Idempotency and hash-stability tests pass |
 | 3. Services, CLI, exports | `run_fit` and `run_batch`, exports built from queries, deprecation shim for old imports | Release 0.9 |
-| 3b. ELN interchange | Catalog metadata additions (Project, Person, Instrument, ExternalReference — migrate early, in phase 2), RO-Crate/.eln exporter with profiles, golden-crate tests | Export passes RO-Crate + ELN validation and imports into a pinned eLabFTW version (see [interchange-eln.md](interchange-eln.md) §12) |
+| 3b. ELN interchange | Catalog metadata additions (Project, Person, Instrument, ExternalReference — migrate early, in phase 2), RO-Crate/.eln exporter with profiles, SHACL validation of exports (user-attached profiles + baseline CI shapes), golden-crate tests | Export passes RO-Crate + ELN validation and imports into a pinned eLabFTW version; NOMAD Central generic .eln import verified by spike (see [interchange-eln.md](interchange-eln.md) §12, §16) |
 | 4. EIS plugin | EIS dataset kind, readers, spec classes, impedance.py adapter, golden tests, CI job against the latest release | Contract holds without changes to the core |
 | 5. Web | Django project, admin first, tasks with a verified backend, generic views driven by dataset kind; narrow .eln importer optional here | Fits run from the browser with idempotent retries |
 | 6. 1.0 and more engines | EISFitpython (global-local), PyEIS if compatible, entry-point discovery if wanted | Public release |
@@ -481,3 +484,11 @@ Revision 2.2 adds the ELN interchange companion document
 adapter, catalog additions (Project, Person, Instrument, ExternalReference,
 acquisition settings, uuids), export-first/narrow-import strategy targeting
 eLabFTW first with a Chemotion spike, and phase 3b for the exporter.
+
+Revision 2.3 settles three more decisions via the companion (§15–§17):
+semantic application profiles are **consumed, not authored** (users attach
+SHACL profiles, e.g. from shacl-graph-editor; pyshacl validates exports in the
+interchange extra only); **NOMAD Central** is the external platform target
+(generic .eln import first, Metainfo plugin in phase 4+); and `Person` carries
+an **identifier list** (ORCID primary, eduID/EduPersonUniqueID via NFDI AAI,
+ROR, ELN-local ids).

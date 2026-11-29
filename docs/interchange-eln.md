@@ -267,8 +267,13 @@ Publishing to the Chemotion repository is a separate, later target.
 | 7 | Personal data defaults | Proposed: omit unless enabled |
 | 8 | ro-crate-py or our own writer | Check library maturity |
 | 9 | Direct API push to eLabFTW as a second route | Not yet researched |
+| 10 | Consume vs author application profiles | **Settled:** consume only; users attach SHACL profiles (e.g. via shacl-graph-editor); see §15 |
+| 11 | Profile violations block export or only attach a report | Open — default proposal: warn and attach report, strict mode opt-in |
+| 12 | NOMAD Central as external platform target | **Settled:** yes; generic .eln import first (tier 1), Metainfo plugin later (tier 2); see §16 |
+| 13 | Person identity model | **Settled:** identifier list with ORCID primary, eduID/EduPersonUniqueID, ROR, ELN-local ids; see §17 |
+| 14 | Whether NOMAD accepts eduID/NFDI AAI identities | Unknown until the spike (§16) |
 
-**Risks:** ELNs differ in what they display; the eLabFTW export format has changed between versions; Chemotion support is unknown; the burden of metadata entry on users may reduce adoption (mitigated by sidecars, defaults and header extraction); scope creep beyond export.
+**Risks:** ELNs differ in what they display; the eLabFTW export format has changed between versions; Chemotion support is unknown; the burden of metadata entry on users may reduce adoption (mitigated by sidecars, defaults and header extraction); scope creep beyond export; NOMAD generic import may discard graph entities (verify at the spike); user-attached SHACL profiles may expect properties we do not model (mitigation: the annotation map makes gaps explicit, and violations reports show exactly which).
 
 ## 12. Definition of done for the first milestone
 
@@ -323,3 +328,96 @@ current data formats**:
   tolerate their absence.
 - Characterization tests (blueprint phase 0) will need the golden metadata to
   come from a sidecar written for the fixtures, not from the files.
+
+---
+
+## 15. Semantic application profiles: consume, not author
+
+**Position (settled):** the framework does not author, host or publish
+application profiles. Researchers create profiles in existing tooling — for
+example the [shacl-graph-editor](https://github.com/ULB-Darmstadt/shacl-graph-editor)
+web UI from the AIMS context — and **attach an existing SHACL profile** to their
+project. The framework's job is to integrate with and validate against such
+profiles at export time.
+
+**Mechanism:**
+
+- `Project` gains a `semantic_profile` reference: a FileRecord (SHACL file,
+  typically Turtle, plus sha256) or an external URL recorded in
+  `ExternalReference`. Profiles are data, attached per project, never baked in.
+- At export, the mapper builds the crate as usual; if a profile is attached and
+  validation is enabled, **pyshacl** validates the emitted JSON-LD graph
+  against the shapes and produces a violations report. Whether violations
+  *block* the export or only attach a report is an open decision (§11).
+- pyshacl is a dependency of the interchange extra only — the domain and the
+  core never see SHACL or RDF (import-linter contract holds).
+
+**Relationship to `InterchangeProfile` (§5.5):** two independent, composable
+knobs. `InterchangeProfile` holds *target-system* quirks (`eln-generic`,
+`elabftw`, `chemotion`); the semantic profile is a *user-supplied* validation
+target. A single export can use both.
+
+**Baseline shapes for CI:** the repo still ships a small SHACL shape set
+generated from the field→property annotation map, used only to validate our own
+golden crates in CI. These are internal QA artifacts, not a published profile,
+and are deliberately kept in sync with the mapping so a published external
+profile and our output cannot drift apart silently.
+
+## 16. NOMAD Central as an interchange target
+
+NOMAD (FAIRmat/NFDI) is the **realistic external platform target** for
+published fit data, alongside ELNs. Two tiers, mirroring the ELN compatibility
+levels (§1):
+
+- **Tier 1 — generic .eln import into NOMAD Central** (goal for 0.9/1.0):
+  spec-conformant packages should import through NOMAD's generic ELN support,
+  keeping files, checksums and basic metadata. This is mostly covered by doing
+  the ELN export correctly; the cost is a **verification spike**: upload a
+  golden crate to NOMAD Central (test deployment, free account) and record what
+  survives. Self-hosted Oasis containers are the fallback for CI/nightly tests.
+- **Tier 2 — Metainfo-level compatibility** (later, phase 4+): a NOMAD custom
+  schema (YAML) or plugin so entries appear as proper `Experiment`/`Measurement`
+  records with technique-specific fields and parameters searchable in NOMAD.
+  Only worth building once the EIS plugin exists and the dataset-kind model has
+  been proven (blueprint §11).
+
+Bookkeeping uses the existing `ExternalReference` table (system `nomad`,
+direction, entry/upload ids, crate hash), exactly as for ELNs.
+
+**To verify at the spike (do not promise before testing):** which metadata
+survives NOMAD's generic .eln import; how authors/persons are attributed;
+whether uploads can carry acquisition settings as extras; the API route for
+programmatic upload as a later alternative to file exchange.
+
+## 17. Identity and user metadata (ORCID, eduID, NFDI AAI)
+
+User-level metadata must be representable because NOMAD Central attributes
+uploads to user accounts and ELNs attribute entries to creators. The `Person`
+model therefore moves from a single optional ORCID field to an **identifier
+list**:
+
+```
+PersonIdentifier:
+  scheme: orcid | eduperson_unique_id | eduid | ror | elabftw_user_id |
+          nomad_user_id | other
+  value: str
+  label: str | None      # free-text, e.g. "institutional login"
+```
+
+- **ORCID is the primary scholarly identifier** — it maps directly to
+  schema.org `identifier` in RO-Crate and is what NOMAD and most ELNs display.
+- **NFDI AAI / eduID identifiers** (`eduperson_unique_id`, `eduid`) are stored
+  as additional schemes. They matter for German research-infrastructure
+  logins; whether NOMAD Central's login (Keycloak-based) accepts them, and
+  whether they can be attached to NOMAD user records, is verified at the spike
+  (§16). They are personal data: export only when the profile enables it (§10).
+- **ROR ids** belong to affiliations (already on `Person.affiliation`).
+- **ELN-local ids** (`elabftw_user_id`, `nomad_user_id`) record the mapping
+  between our `Person` rows and external accounts; they are what makes
+  attribution idempotent across systems, alongside `ExternalReference`.
+- On ELN import, the importing user's ELN account becomes the creator (§2.2);
+  our `Person` metadata is therefore best-effort attribution, not an identity
+  system.
+
+**Out of scope for 1.0:** federated login (OIDC via NFDI AAI) for the web app.
+The identifier list keeps the data model ready for it without committing to it.
